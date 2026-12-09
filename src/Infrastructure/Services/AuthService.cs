@@ -50,6 +50,17 @@ public class AuthService : IAuthService
     public async Task<OtpSendResult> SendLoginOtpAsync(string? userId, string phone, string culture, bool isRegistered,
         string? ipAddress, CancellationToken cancellationToken = default)
     {
+        // A freshly delivered code cannot be verified while the phone is locked after too many
+        // failed attempts. Do not charge for and advertise an unusable SMS; surface the remaining
+        // lock time through the existing 429 response instead.
+        var verificationAttempts = await _authRepository.GetOtpAttemptAsync($"login:{phone}", cancellationToken);
+        var now = DateTime.UtcNow;
+        if (verificationAttempts?.LockedUntilUtc is { } lockedUntilUtc && lockedUntilUtc > now)
+        {
+            var retryAfterSeconds = (int)Math.Ceiling((lockedUntilUtc - now).TotalSeconds);
+            return OtpSendResult.RateLimited(Math.Max(1, retryAfterSeconds));
+        }
+
         // Support can mint a code from the back office and read it out to whoever is on the phone,
         // deliberately without texting the number. Sending a second code while that one is live
         // would text the person the panel just decided not to text, and would leave the code the

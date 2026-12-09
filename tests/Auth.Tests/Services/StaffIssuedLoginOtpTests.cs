@@ -29,6 +29,25 @@ public sealed class StaffIssuedLoginOtpTests
     private const string Phone = "5077663021";
 
     [Fact]
+    public async Task SendLoginOtpAsync_WhileVerificationIsLocked_ShouldReturnRateLimitWithoutSending()
+    {
+        using var dynamoDb = new LoginOtpDynamoDbClient();
+        dynamoDb.AddOtpAttempt($"login:{Phone}", failedAttempts: 5, DateTime.UtcNow.AddMinutes(5));
+        var sms = new RecordingSmsProviderFactory();
+        var eventBus = new RecordingEventBusManager();
+        var service = CreateService(dynamoDb, sms, eventBus);
+
+        var result = await service.SendLoginOtpAsync("user-1", Phone, "tr-TR", true, "1.2.3.4");
+
+        Assert.False(result.IsSuccess);
+        Assert.True(result.IsRateLimited);
+        Assert.InRange(result.RetryAfterSeconds, 295, 300);
+        Assert.Empty(sms.Sent);
+        Assert.Empty(eventBus.Published);
+        Assert.Empty(dynamoDb.PutRequests);
+    }
+
+    [Fact]
     public async Task SendLoginOtpAsync_WhileAStaffIssuedCodeIsValid_ShouldDeliverNothing()
     {
         using var dynamoDb = new LoginOtpDynamoDbClient();
@@ -121,6 +140,8 @@ public sealed class StaffIssuedLoginOtpTests
     {
         private readonly ConcurrentDictionary<string, List<Dictionary<string, AttributeValue>>> _queryItems =
             new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, Dictionary<string, AttributeValue>> _getItems =
+            new(StringComparer.Ordinal);
 
         public LoginOtpDynamoDbClient()
             : base(new AnonymousAWSCredentials(), RegionEndpoint.EUCentral1)
@@ -128,6 +149,18 @@ public sealed class StaffIssuedLoginOtpTests
         }
 
         public List<PutItemRequest> PutRequests { get; } = [];
+
+        public void AddOtpAttempt(string key, int failedAttempts, DateTime lockedUntilUtc)
+        {
+            var entity = new OtpAttemptEntity
+            {
+                Key = key,
+                FailedAttempts = failedAttempts,
+                LockedUntilUtc = lockedUntilUtc
+            };
+
+            _getItems[$"{entity.Pk}|{entity.Sk}"] = entity.ToAttributeMap();
+        }
 
         public void AddLoginOtp(string phone, string otp, TimeSpan expiresIn, string? issuedByStaffId)
         {
@@ -162,11 +195,13 @@ public sealed class StaffIssuedLoginOtpTests
 
         public override Task<GetItemResponse> GetItemAsync(GetItemRequest request, CancellationToken cancellationToken = default)
         {
-            // The send path reads OTP attempt counters through this; nothing is stored for them.
+            var key = $"{request.Key["pk"].S}|{request.Key["sk"].S}";
             return Task.FromResult(new GetItemResponse
             {
                 HttpStatusCode = HttpStatusCode.OK,
-                Item = new Dictionary<string, AttributeValue>()
+                Item = _getItems.TryGetValue(key, out var item)
+                    ? item
+                    : new Dictionary<string, AttributeValue>()
             });
         }
 

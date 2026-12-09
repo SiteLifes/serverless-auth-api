@@ -23,7 +23,12 @@ public class ValidateOtp : IEndpoint
             : await authService.VerifyOtpAsync(request.Key, request.Otp, cancellationToken);
         if (result.IsLocked)
         {
-            return Results.StatusCode(StatusCodes.Status429TooManyRequests);
+            return Results.Problem(new ProblemDetails
+            {
+                Status = StatusCodes.Status429TooManyRequests,
+                Title = "Çok fazla hatalı OTP denemesi.",
+                Detail = "Lütfen kısa bir süre sonra yeniden OTP isteyiniz."
+            });
         }
 
         if (!result.IsSuccess)
